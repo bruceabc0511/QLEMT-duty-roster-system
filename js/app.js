@@ -34,6 +34,11 @@
     trainingOverrides: {},
     monthCache: new Map(),
     lastSyncAt: 0,
+    serverOffsetMs: 0,
+    lastRenderedToday: '',
+    lastRenderedOpen: null,
+    openTimer: null,
+    monthReqId: 0,
     modal: null,          // { date, editing, tier, selections: [{tier, start}], targetName }
     pollTimer: null,
     busy: false,
@@ -41,7 +46,24 @@
 
   // ---------------- 共用工具 ----------------
   const isAdmin = () => state.session && state.session.role === 'admin';
-  const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+  function syncServerTime(iso) {
+    if (!iso) return;
+    const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : iso + '+08:00';
+    const ts = Date.parse(normalized);
+    if (!Number.isNaN(ts)) state.serverOffsetMs = ts - Date.now();
+  }
+  function taipeiNowParts() {
+    const nowMs = Date.now() + state.serverOffsetMs;
+    const d = new Date(nowMs + 8 * 3600 * 1000);
+    return {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: d.getUTCHours(),
+      nowMs,
+    };
+  }
+  const todayStr = () => { const t = taipeiNowParts(); return `${t.year}-${pad(t.month)}-${pad(t.day)}`; };
   const hhmm = h => `${pad(h)}:00`;
   const range = (s, e) => `${hhmm(s)}–${hhmm(e)}`;
 
@@ -79,14 +101,13 @@
     return 1;
   }
 
-  /** 檢查指定年月是否已開放一般成員選填（每月 20 號 20:00 開放次月班表） */
+  /** 檢查指定年月是否已開放一般成員選填（每月 20 號 20:00 開放次月班表，依台灣時間） */
   function getMonthOpenInfo(year, month) {
-    const d = new Date();
-    const ty = d.getFullYear(), tm = d.getMonth() + 1, td = d.getDate(), th = d.getHours();
+    const { year: ty, month: tm, day: td, hour: th, nowMs } = taipeiNowParts();
     const diff = (year - ty) * 12 + (month - tm);
     const timeStr = `${pad(OPEN_HOUR)}:00`;
-    if (diff < 0) return { open: false, reason: '已過去的月份無法再變更', banner: '' };
-    if (diff === 0) return { open: true, reason: '', banner: '' };
+    if (diff < 0) return { open: false, reason: '已過去的月份無法再變更', banner: '', msUntilOpen: 0 };
+    if (diff === 0) return { open: true, reason: '', banner: '', msUntilOpen: 0 };
     if (diff === 1) {
       const isOpened = td > OPEN_DAY || (td === OPEN_DAY && th >= OPEN_HOUR);
       if (isOpened) {
@@ -95,13 +116,16 @@
           reason: '',
           bannerType: 'open',
           banner: `🔓 ${year - 1911}年${month}月班表已開放選填`,
+          msUntilOpen: 0,
         };
       }
+      const openUtcMs = Date.UTC(ty, tm - 1, OPEN_DAY, OPEN_HOUR - 8, 0, 0);
       return {
         open: false,
         reason: `次月（${month}月）班表將於本月 ${OPEN_DAY} 日 ${timeStr} 自動開放選填`,
         bannerType: 'wait',
         banner: `⏰ ${year - 1911}年${month}月班表將於本月 ${OPEN_DAY} 號 ${timeStr} 自動開放選填（目前僅供預覽，管理員可先行排班）`,
+        msUntilOpen: Math.max(0, openUtcMs - nowMs),
       };
     }
     return {
@@ -109,6 +133,7 @@
       reason: `${month}月班表尚未開放選填（每月 ${OPEN_DAY} 日 ${timeStr} 開放次月班表）`,
       bannerType: 'wait',
       banner: `🔒 ${year - 1911}年${month}月班表尚未開放選填（將於前一個月 ${OPEN_DAY} 號 ${timeStr} 自動開放）`,
+      msUntilOpen: 0,
     };
   }
 
@@ -146,8 +171,8 @@
     return state.lockedT2Set.has(dateStr);
   }
   function isPastMonth(year, month) {
-    const t = new Date();
-    return year < t.getFullYear() || (year === t.getFullYear() && month < t.getMonth() + 1);
+    const t = taipeiNowParts();
+    return year < t.year || (year === t.year && month < t.month);
   }
   function rebuildIndexes(data) {
     const byDate = new Map();
@@ -187,9 +212,16 @@
     try {
       return await API.call(action, Object.assign({ token: state.session && state.session.token }, payload));
     } catch (e) {
-      if (String(e.message).startsWith('SESSION_EXPIRED')) {
+      const msg = String(e.message || '');
+      if (msg.startsWith('SESSION_EXPIRED')) {
         logout();
-        toast(e.message.replace(/^SESSION_EXPIRED：/, ''), 'err');
+        toast(msg.replace(/^SESSION_EXPIRED：/, ''), 'err');
+      } else if (msg.startsWith('MUST_CHANGE_PIN') && state.session) {
+        state.session.mustChangePin = true;
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(state.session));
+        clearInterval(state.pollTimer);
+        openPinModal(true);
+        toast(msg.replace(/^MUST_CHANGE_PIN：/, ''), 'err');
       }
       throw e;
     } finally {
@@ -203,8 +235,8 @@
     $('#appView').classList.add('hidden');
     $('#userArea').classList.add('hidden');
     $('#topbarQuick').classList.add('hidden');
-    if (API.mode === 'mock') {
-      $('#mockHint').innerHTML = `目前尚未設定 Google 試算表連線網址（<code>js/config.js</code> 的 <code>API_URL</code>），資料暫存於本機瀏覽器。`;
+    if (API.mode !== 'google') {
+      $('#mockHint').innerHTML = `目前尚未設定 Google 試算表連線網址（<code>js/config.js</code> 的 <code>API_URL</code>）。`;
     } else {
       $('#mockHint').innerHTML = '';
     }
@@ -229,7 +261,6 @@
       $('#loginPin').value = '';
       toast(`歡迎，${s.name}！`, 'ok');
       await enterApp();
-      if (s.mustChangePin) openPinModal(true);
     } catch (err) { toast(err.message, 'err'); }
   });
 
@@ -241,6 +272,7 @@
     state.lockedT2Set.clear();
     state.holidaysMap = {};
     clearInterval(state.pollTimer);
+    clearTimeout(state.openTimer);
     if (dayObserver) { dayObserver.disconnect(); dayObserver = null; }
     if (todayObserver) { todayObserver.disconnect(); todayObserver = null; }
     const fab = $('#todayFab');
@@ -313,14 +345,21 @@
     $('#trainingManageBtn').classList.toggle('hidden', !isAdmin());
     $('#holidayManageBtn').classList.toggle('hidden', !isAdmin());
     const mb = $('#modeBadge');
-    mb.textContent = API.mode === 'mock' ? '離線模式' : 'Google試算表已連線';
-    mb.classList.toggle('mock', API.mode === 'mock');
+    mb.textContent = API.mode === 'google' ? 'Google試算表已連線' : '未設定連線網址';
+    mb.classList.toggle('mock', API.mode !== 'google');
     mb.classList.toggle('hidden', !isAdmin());
     $('#sheetLink').classList.toggle('hidden', !isAdmin() || !state.data?.sheetUrl);
 
     // 預設自動收合上方工具列與統計面板，減少畫面干擾
     setTopMenuCollapsed(true);
     setDashboardCollapsed(true);
+
+    if (state.session.mustChangePin) {
+      clearInterval(state.pollTimer);
+      clearTimeout(state.openTimer);
+      openPinModal(true);
+      return;
+    }
 
     await loadMonth();
     if (window.innerWidth <= 760) {
@@ -338,20 +377,8 @@
     }
   });
 
-  function allMonthDatesWithMarker(year, month) {
-    const days = new Date(year, month, 0).getDate();
-    const ym = `${year}-${pad(month)}`;
-    const list = Array.from({ length: days }, (_, i) => `${ym}-${pad(i + 1)}`);
-    list.push(`${ym}-00`); // 初始化標記（代表此月份已套用二車預設全鎖定）
-    return list;
-  }
-
   function applyMonthData(d) {
-    d.lockedT2Dates = d.lockedT2Dates || [];
-    const marker = `${d.year}-${pad(d.month)}-00`;
-    if (!d.lockedT2Dates.includes(marker)) {
-      d.lockedT2Dates = allMonthDatesWithMarker(d.year, d.month);
-    }
+    d.lockedT2Dates = (d.lockedT2Dates || []).filter(x => !String(x).endsWith('-00'));
     const ym = `${d.year}-${pad(d.month)}`;
     state.monthCache.set(ym, d);
     if (d.year !== state.year || d.month !== state.month) return;
@@ -364,8 +391,8 @@
     if (!$('#t2Modal').classList.contains('hidden')) renderT2Modal();
   }
 
-  async function loadMonth(silent = false, { force = false } = {}) {
-    const reqYear = state.year, reqMonth = state.month;
+  async function loadMonth(silent = false, { force = false, year = state.year, month = state.month, commitMonth = false, reqId = null } = {}) {
+    const reqYear = year, reqMonth = month;
     const ym = `${reqYear}-${pad(reqMonth)}`;
     const cached = !force ? state.monthCache.get(ym) : null;
     try {
@@ -375,14 +402,30 @@
         version: cached && cached.version ? cached.version : undefined,
         force: force || undefined,
       }, { silent });
-      if (d.year !== state.year || d.month !== state.month) return;  // 使用者已切換月份
+      syncServerTime(d.serverTime);
+      if (reqId != null && reqId !== state.monthReqId) return false;
+      if (commitMonth) {
+        state.year = d.year;
+        state.month = d.month;
+      } else if (d.year !== state.year || d.month !== state.month) {
+        return false;  // 使用者已切換月份
+      }
       if (d.unchanged) {
         state.lastSyncAt = Date.now();
         $('#syncText').textContent = '最後更新 ' + new Date().toLocaleTimeString('zh-TW', { hour12: false });
-        return;
+        const curOpen = getMonthOpenInfo(state.year, state.month).open;
+        if (todayStr() !== state.lastRenderedToday || curOpen !== state.lastRenderedOpen) {
+          render();
+          if (state.modal) renderModal();
+        }
+        return true;
       }
       applyMonthData(d);
-    } catch (e) { if (!silent) toast(e.message, 'err'); }
+      return true;
+    } catch (e) {
+      if (!silent && !String(e.message || '').startsWith('MUST_CHANGE_PIN')) toast(e.message, 'err');
+      return false;
+    }
   }
 
   function shiftsOn(date) { return state.shiftsByDate.get(date) || []; }
@@ -395,6 +438,14 @@
     if (state.data.sheetUrl) link.href = state.data.sheetUrl;
 
     const openInfo = getMonthOpenInfo(year, month);
+    state.lastRenderedToday = todayStr();
+    state.lastRenderedOpen = openInfo.open;
+    clearTimeout(state.openTimer);
+    if (!openInfo.open && openInfo.msUntilOpen > 0 && openInfo.msUntilOpen <= 3600 * 1000) {
+      state.openTimer = setTimeout(() => {
+        if (state.session) { render(); if (state.modal) renderModal(); }
+      }, openInfo.msUntilOpen + 300);
+    }
     const bannerEl = $('#monthOpenBanner');
     if (openInfo.banner) {
       bannerEl.textContent = openInfo.banner;
@@ -457,7 +508,7 @@
         (CFG.TIER[2].shifts || []).forEach(t2Def => {
           const span2 = t2Def.span || 1;
           grid += locked2
-            ? `<div class="slot locked ${t2Def.row === 1 ? 'first-locked' : ''}" style="grid-row:${t2Def.row} / span ${span2}" data-date="${date}" data-tier="2" data-hour="${t2Def.start}" title="本日無二車"></div>`
+            ? `<div class="slot locked" style="grid-row:${t2Def.row} / span ${span2}" data-date="${date}" data-tier="2" data-hour="${t2Def.start}" title="本日無二車"></div>`
             : `<div class="slot t2" style="grid-row:${t2Def.row} / span ${span2}" data-date="${date}" data-tier="2" data-hour="${t2Def.start}" title="二車 ${t2Def.name}（${range(t2Def.start, t2Def.end)}）"><span class="slot-hint">${esc(t2Def.name)}</span></div>`;
         });
         list.forEach(s => {
@@ -534,7 +585,7 @@
       $('#gapSub').textContent = t1Remaining ? '尚有空班，請踴躍登記' : '一車已全數排滿 🎉';
     }
     $('#t2Value').textContent = t2Remaining;
-    const lockedCount = Math.max(0, state.lockedT2Set.size - (state.lockedT2Set.has(`${year}-${pad(month)}-00`) ? 1 : 0));
+    const lockedCount = state.lockedT2Set.size;
     const openT2Count = Math.max(0, days - lockedCount);
     $('#t2Sub').textContent = openT2Count ? `不列入排班率（本月開放 ${openT2Count} 天）` : '不列入排班率（全月鎖定）';
     const me = state.session ? state.session.name : '';
@@ -770,8 +821,7 @@
 
   // ---------------- 月份切換 ----------------
   function switchToMonth(year, month, { autoScroll = 'smart', smoothScroll = true } = {}) {
-    state.year = year;
-    state.month = month;
+    const reqId = ++state.monthReqId;
     const ym = `${year}-${pad(month)}`;
     const cached = state.monthCache.get(ym);
     const afterRender = () => {
@@ -786,16 +836,17 @@
       }
     };
     if (cached) {
+      state.year = year;
+      state.month = month;
       state.data = cached;
       rebuildIndexes(cached);
       render();
       afterRender();
-      loadMonth(true);
+      loadMonth(true, { year, month });
     } else {
-      state.data = { shifts: [], lockedT2Dates: [], members: state.data.members, holidays: {}, sheetUrl: '' };
-      rebuildIndexes(state.data);
-      $('#monthLabel').textContent = `${year - 1911}年${month}月（${year}）`;
-      loadMonth(false).then(() => afterRender());
+      loadMonth(false, { year, month, commitMonth: true, reqId }).then(ok => {
+        if (ok) afterRender();
+      });
     }
   }
   function shiftMonth(delta) {
@@ -804,23 +855,18 @@
   }
   $('#prevMonth').onclick = () => shiftMonth(-1);
   $('#nextMonth').onclick = () => shiftMonth(1);
-  $('#todayBtn').onclick = () => { const t = new Date(); switchToMonth(t.getFullYear(), t.getMonth() + 1, { autoScroll: 'today' }); };
+  $('#todayBtn').onclick = () => { const t = taipeiNowParts(); switchToMonth(t.year, t.month, { autoScroll: 'today' }); };
   $('#refreshBtn').onclick = () => loadMonth(false, { force: true });
 
   // ---------------- 二車鎖定管理（預設全部鎖定） ----------------
   async function toggleT2DateLock(date, locked) {
     try {
-      const [y, m] = date.split('-').map(Number);
-      const marker = `${y}-${pad(m)}-00`;
-      const dates = locked ? [date, marker] : [date];
-      const res = await call('setTier2Lock', { dates, locked });
+      const res = await call('setTier2Lock', { dates: [date], locked });
       toast(`${date} 二車已${locked ? '鎖定' : '開放'}`, 'ok');
       if (res && res.monthData) {
         applyMonthData(res.monthData);
       } else {
-        const list = res.lockedT2Dates || [];
-        if (!list.includes(marker)) list.push(marker);
-        state.data.lockedT2Dates = list;
+        state.data.lockedT2Dates = (res.lockedT2Dates || []).filter(x => !String(x).endsWith('-00'));
         rebuildIndexes(state.data);
         render();
         if (state.modal) renderModal();
@@ -833,18 +879,14 @@
     const { year, month } = state;
     const days = new Date(year, month, 0).getDate();
     const ym = `${year}-${pad(month)}`;
-    const marker = `${ym}-00`;
     const dates = Array.from({ length: days }, (_, i) => `${ym}-${pad(i + 1)}`);
-    if (locked) dates.push(marker);
     try {
       const res = await call('setTier2Lock', { dates, locked });
       toast(`本月二車已全數${locked ? '鎖定' : '開放'}`, 'ok');
       if (res && res.monthData) {
         applyMonthData(res.monthData);
       } else {
-        const list = res.lockedT2Dates || [];
-        if (!list.includes(marker)) list.push(marker);
-        state.data.lockedT2Dates = list;
+        state.data.lockedT2Dates = (res.lockedT2Dates || []).filter(x => !String(x).endsWith('-00'));
         rebuildIndexes(state.data);
         render();
         renderT2Modal();
@@ -905,7 +947,7 @@
       }
       return toast('本日無二車，時段已鎖定未開放排班', 'err');
     }
-    const slot = e.target.closest('.slot:not(.na)');
+    const slot = e.target.closest('.slot');
     if (!slot) return;
     const date = slot.dataset.date;
     const chk = checkDateBookable(date);
@@ -930,7 +972,7 @@
   });
 
   /** 計算某日某車別所有可選班別與占用狀況 */
-  function slotOptions(date, tier, editing, personName, currentSelections = []) {
+  function slotOptions(date, tier, editing, personName) {
     const t = CFG.TIER[tier];
     const who = personName || (editing ? editing.name : state.session.name);
     const list = shiftsOn(date).filter(s => !editing || s.id !== editing.id);
@@ -944,8 +986,7 @@
       });
       const sameTier = clash.find(s => s.tier === tier);
       const selfOther = clash.find(s => s.tier !== tier && s.name === who);
-      const hasT1Shift = list.some(s => s.tier === 1 && s.start === st)
-        || (!editing && currentSelections.some(s => s.tier === 1 && s.start === st));
+      const hasT1Shift = list.some(s => s.tier === 1 && s.start === st);
       let taken = '';
       if (locked2) taken = '二車時段已鎖定';
       else if (tier === 2 && !hasT1Shift) taken = `需先有一車${def.name}`;
@@ -1005,7 +1046,7 @@
 
     // 移除已被他人搶先、被鎖定或無一車排班時先選的二車時段
     m.selections = m.selections.filter(sel => {
-      const tierOpts = slotOptions(m.date, sel.tier, m.editing, m.targetName, m.selections);
+      const tierOpts = slotOptions(m.date, sel.tier, m.editing, m.targetName);
       const found = tierOpts.find(o => o.start === sel.start);
       return found && !found.taken;
     });
@@ -1014,7 +1055,6 @@
     const t2Defs = CFG.TIER[2].shifts || [];
     const hasAnyT1ForT2 = t2Defs.some(def =>
       shiftsOn(m.date).filter(s => !m.editing || s.id !== m.editing.id).some(s => s.tier === 1 && s.start === def.start)
-      || (!m.editing && m.selections.some(s => s.tier === 1 && s.start === def.start))
     );
     $('#tier2TabBtn').classList.toggle('locked-tab', locked2 || !hasAnyT1ForT2);
     $('#tier2TabSub').textContent = locked2 ? '🔒 已鎖定未開放' : (!hasAnyT1ForT2 ? '⚠️ 需先有一車對應班' : '早08–12｜中12–16｜晚16–22');
@@ -1033,7 +1073,7 @@
         <div class="multi-chips">${chips || '<span class="muted">尚未選取班別</span>'}</div>`;
     }
 
-    const opts = slotOptions(m.date, m.tier, m.editing, m.targetName, m.selections);
+    const opts = slotOptions(m.date, m.tier, m.editing, m.targetName);
     $('#slotList').innerHTML = opts.map(o => {
       const selIdx = m.selections.findIndex(s => s.tier === m.tier && s.start === o.start);
       const isSelected = selIdx !== -1;
@@ -1080,7 +1120,6 @@
       const t2Defs = CFG.TIER[2].shifts || [];
       const hasAny = t2Defs.some(def =>
         shiftsOn(m.date).filter(s => !m.editing || s.id !== m.editing.id).some(s => s.tier === 1 && s.start === def.start)
-        || (!m.editing && m.selections.some(s => s.tier === 1 && s.start === def.start))
       );
       if (!hasAny) {
         toast('當日一車尚未有人排班，不可先排二車', 'err');
@@ -1204,9 +1243,15 @@
     if (newPin !== $('#newPin2').value) return toast('兩次輸入的新 PIN 碼不一致', 'err');
     try {
       await call('changePin', { oldPin, newPin });
+      const wasForced = !!(state.session && state.session.mustChangePin);
+      if (state.session) {
+        state.session.mustChangePin = false;
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(state.session));
+      }
       delete $('#pinModal').dataset.locked;
       closeModal('#pinModal');
       toast('PIN 碼已變更', 'ok');
+      if (wasForced) await enterApp();
     } catch (err) { toast(err.message, 'err'); }
   });
 
@@ -1543,9 +1588,6 @@
 
   // ---------------- 啟動 ----------------
   $('#unitName').textContent = CFG.UNIT_NAME;
-  window.addEventListener('storage', e => {
-    if (API.mode === 'mock' && e.key === 'vems_db_v2' && state.session) loadMonth(true);
-  });
   if (state.session) enterApp().catch(() => logout());
   else initLogin();
 })();
