@@ -74,6 +74,7 @@ function createGasEnv({ fixedNow } = {}) {
           setBackground: () => range,
           setFontWeights: () => range,
           setFontWeight: () => range,
+          setFontColors: () => range,
           setFontColor: () => range,
           setFontSize: () => range,
           setHorizontalAlignment: () => range,
@@ -398,6 +399,45 @@ async function test(name, fn) {
     assert.strictEqual(typeof env.ctx.apiAddShift, 'undefined');
     assert.strictEqual(typeof env.ctx.getShiftByRow_, 'undefined');
     assert.strictEqual(env.ctx.COLOR.na, undefined);
+  });
+
+  // 登記時間註記格式 (MMDD,HH:MM:SS) 與本人/管理員顏色區分
+  await test('Timestamp note: formats (MMDD,HH:MM:SS) for all shifts with black/purple distinction', () => {
+    const env = createGasEnv({ fixedNow: '2026-12-24T18:01:02+08:00' });
+    seedMembersAndShifts(env, [
+      { name: '管理員', pin: '9999', role: 'admin' },
+      { name: '王小明', pin: '1234', role: 'member' },
+      { name: '陳小華', pin: '5678', role: 'member' },
+    ]);
+    const user = env.ctx.apiLogin({ name: '王小明', pin: '1234' });
+    const admin = env.ctx.apiLogin({ name: '管理員', pin: '9999' });
+
+    const selfRes = env.ctx.apiAddShifts({ token: user.token, date: '2026-12-25', items: [{ tier: 1, start: 8 }] });
+    assert.strictEqual(selfRes.added[0].createdAt, '2026-12-24 18:01:02');
+    assert.strictEqual(selfRes.added[0].adminNote, '');
+
+    env.setNow('2026-12-24T18:05:09+08:00');
+    const admRes = env.ctx.apiAddShifts({
+      token: admin.token, date: '2026-12-25', items: [{ tier: 1, start: 12 }], targetName: '陳小華',
+    });
+    assert.strictEqual(admRes.added[0].createdAt, '2026-12-24 18:05:09');
+    assert.strictEqual(admRes.added[0].adminNote, '管理員異動');
+
+    const mini = env.ctx.buildDayMiniGrid_(
+      [selfRes.added[0], admRes.added[0]],
+      true,
+      3
+    );
+    assert.strictEqual(mini.vals[0][0], '王小明\n1224,18:01:02');
+    assert.strictEqual(mini.colors[0][0], '#000000');
+    assert.strictEqual(mini.vals[1][0], '陳小華\n1224,18:05:09');
+    assert.strictEqual(mini.colors[1][0], '#7b1fa2');
+
+    // 本人修改自己的班會更新登記時間並恢復為本人樣式
+    env.setNow('2026-12-24T19:00:00+08:00');
+    const updSelf = env.ctx.apiUpdateShift({ token: user.token, id: selfRes.added[0].id, tier: 1, start: 16 });
+    assert.strictEqual(updSelf.createdAt, '2026-12-24 19:00:00');
+    assert.strictEqual(updSelf.adminNote, '');
   });
 
   console.log(`\nAll ${passed} tests passed!`);

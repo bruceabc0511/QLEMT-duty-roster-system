@@ -869,14 +869,32 @@ main#appView {
   box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
 }
 
-.shift .adm-tag {
+.adm-tag {
   font-size: 8px;
-  font-weight: 500;
-  color: #960d78;
-  background: rgba(255, 255, 255, 0.7);
-  padding: 1px 4px;
+  font-weight: 600;
+  color: #000000;
+  background: #ffffff;
+  padding: 1px 3px;
   border-radius: 4px;
   line-height: 1.25;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.adm-tag.adm-by-self {
+  background: #ffffff;
+  color: #000000;
+}
+
+.adm-tag.adm-by-admin {
+  background: #ffffff;
+  color: #7b1fa2;
+}
+
+.existing .adm-tag {
+  font-size: 12px;
+  padding: 1px 6px;
+  border: 1px solid #E5E7EB;
 }
 
 .shift.t1 {

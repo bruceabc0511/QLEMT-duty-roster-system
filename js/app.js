@@ -66,6 +66,10 @@
   const todayStr = () => { const t = taipeiNowParts(); return `${t.year}-${pad(t.month)}-${pad(t.day)}`; };
   const hhmm = h => `${pad(h)}:00`;
   const range = (s, e) => `${hhmm(s)}–${hhmm(e)}`;
+  function formatCreatedTag(createdAt) {
+    const m = String(createdAt || '').match(/^\d{4}-(\d{2})-(\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+    return m ? `${m[1]}${m[2]},${m[3]}` : '';
+  }
 
   function getShiftDef(tier, start) {
     const t = CFG.TIER[tier];
@@ -519,8 +523,13 @@
           const shiftName = def ? def.name : '';
           const mine = s.name === me;
           const canEdit = (mine && !notBookable) || adm;
-          const noteHtml = s.adminNote ? `<span class="adm-tag">(${esc(s.adminNote)})</span>` : '';
-          const noteTitle = s.adminNote ? ` [${s.adminNote}]` : '';
+          const tsTag = formatCreatedTag(s.createdAt);
+          const isAdminFill = !!s.adminNote;
+          const tagText = tsTag || s.adminNote;
+          const noteHtml = tagText
+            ? `<span class="adm-tag ${isAdminFill ? 'adm-by-admin' : 'adm-by-self'}">${esc(tagText)}</span>`
+            : '';
+          const noteTitle = tagText ? ` [${isAdminFill ? '管理員填寫 ' : ''}${tagText}]` : '';
           grid += `<div class="shift t${s.tier} ${mine ? 'mine' : ''} ${canEdit ? 'editable' : ''}" style="grid-row:${row} / span ${span}"
             ${canEdit ? `data-id="${s.id}"` : ''} title="${CFG.TIER[s.tier].name} ${shiftName ? shiftName + ' ' : ''}${range(s.start, dispEnd)}｜${esc(s.name)}${noteTitle}${canEdit ? '（點擊可修改）' : ''}">
             <span>${esc(s.name)}</span>${noteHtml}</div>`;
@@ -1026,7 +1035,10 @@
     const editingOther = m.editing && m.editing.name !== state.session.name;
     $('#shiftTitle').textContent = `${y - 1911}年${mo}月${d}日${trainTag}（${wd}）${m.editing ? (editingOther ? ` 管理員修改「${m.editing.name}」的排班` : ' 修改我的排班') : ' 登記協勤'}`;
 
-    const noteInfo = (m.editing && m.editing.adminNote) ? `（異動註記：<b>${esc(m.editing.adminNote)}</b>）` : '';
+    const editTag = m.editing ? (formatCreatedTag(m.editing.createdAt) || m.editing.adminNote) : '';
+    const noteInfo = editTag
+      ? `（登記時間：<span class="adm-tag ${m.editing.adminNote ? 'adm-by-admin' : 'adm-by-self'}">${esc(editTag)}</span>${m.editing.adminNote ? ' 管理員填寫' : ''}）`
+      : '';
     $('#shiftExisting').innerHTML = m.editing
       ? `<div class="existing">目前登記：<b>${esc(m.editing.name)} — ${CFG.TIER[m.editing.tier].name} ${getShiftLabel(m.editing.tier, m.editing.start, m.editing.end)}</b> ${noteInfo}<br>可改選其他班別${adm ? '或更換人員' : ''}後按「儲存修改」，或按「取消此班」。</div>`
       : '';
@@ -1036,7 +1048,7 @@
     if (adm) {
       const names = Array.from(new Set([...state.data.members, ...(m.editing ? [m.editing.name] : [])]));
       const sel = $('#shiftTargetMember');
-      sel.innerHTML = names.map(n => `<option value="${esc(n)}" ${n === m.targetName ? 'selected' : ''}>${esc(n)}${n !== state.session.name ? '（管理員異動）' : ''}</option>`).join('');
+      sel.innerHTML = names.map(n => `<option value="${esc(n)}" ${n === m.targetName ? 'selected' : ''}>${esc(n)}${n !== state.session.name ? '（管理員代排）' : ''}</option>`).join('');
       const locked2 = isT2Locked(m.date);
       $('#t2LockStatusText').textContent = `當日二車狀態：${locked2 ? '🔒 已鎖定（隊員無法選填）' : '🔓 開放排班中'}`;
       const btn = $('#toggleDayT2Btn');
@@ -1177,7 +1189,8 @@
       if (m.editing) {
         const sel = m.selections[0];
         res = await call('updateShift', { id: m.editing.id, tier: sel.tier, start: sel.start, targetName: payloadTarget });
-        toast(res.adminNote ? '已更新排班（已註記：管理員異動）' : '已更新排班', 'ok');
+        const updTag = formatCreatedTag(res && res.createdAt);
+        toast(updTag ? `已更新排班（${updTag}）` : '已更新排班', 'ok');
       } else {
         const ordered = [...m.selections].sort((a, b) => a.tier - b.tier || a.start - b.start);
         res = await call('addShifts', {
